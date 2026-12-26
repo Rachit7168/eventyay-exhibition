@@ -174,8 +174,9 @@ def test_checkout_uses_exhibition_currency_and_rejects_stale_cart(shop_event):
     assert "#exhibition-packages" in stale.url
     refreshed_listing = client.get(_url(shop_event, "public_call"))
     assert refreshed_listing.status_code == 200
-    assert not refreshed_listing.context["selected"]
+    assert not refreshed_listing.context["cart_has_products"]
     refreshed_product = refreshed_listing.context["products_by_category"][0][1][0]
+    assert refreshed_product.selected_count == 0
     assert refreshed_product.initial_price == Decimal("50.00")
     assert 'name="currency" value="USD"' in refreshed_listing.content.decode()
     with scopes_disabled():
@@ -315,7 +316,9 @@ def test_public_checkout_rejects_missing_stale_and_legacy_currency_tokens(shop_e
     session[checkout_session_key(shop_event)] = {"products": [product.pk], "prices": ["51.50"], "variations": [None]}
     session.save()
     assert client.get(_url(shop_event, "shop.checkout.details")).url.endswith("#exhibition-packages")
-    assert not client.get(_url(shop_event, "public_call")).context["selected"]
+    listing = client.get(_url(shop_event, "public_call"))
+    assert not listing.context["cart_has_products"]
+    assert listing.context["products_by_category"][0][1][0].selected_count == 0
     response = client.post(_url(shop_event, "shop"), {**selection, "currency": "USD"})
     assert response.url == _url(shop_event, "shop.checkout.details")
     assert client.session[checkout_session_key(shop_event)]["currency"] == "USD"
