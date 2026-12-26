@@ -94,7 +94,7 @@ def valid_payment_method_id(value):
     return isinstance(value, str) and re.fullmatch(r"pm_[A-Za-z0-9_]{1,252}", value) is not None
 
 
-def stripe_provider_usable(provider, total=None):
+def stripe_provider_usable(provider, total=None, *, currency=None):
     """Only the enabled Stripe card method with compatible Exhibition checkout settings."""
     if not provider.is_enabled:
         return False
@@ -117,10 +117,18 @@ def stripe_provider_usable(provider, total=None):
             "_fee_percent", as_type=Decimal, default=0
         ):
             return False
-        if total is not None:
-            if provider.settings._total_min is not None and total < Decimal(provider.settings._total_min):
+        minimum, maximum = provider.settings._total_min, provider.settings._total_max
+        if minimum is not None or maximum is not None:
+            # Ticket limits are denominated in the ticket currency. Never compare
+            # raw amounts across currencies or invent an exchange rate.
+            if currency is None:
+                setting = getattr(provider.event, "exhibition_currency_setting", None)
+                currency = setting.currency if setting else provider.event.currency
+            if currency != provider.event.currency:
                 return False
-            if provider.settings._total_max is not None and total > Decimal(provider.settings._total_max):
+            if total is not None and minimum is not None and total < Decimal(minimum):
+                return False
+            if total is not None and maximum is not None and total > Decimal(maximum):
                 return False
     except (StripeCheckoutError, AttributeError, ImportError, InvalidOperation, TypeError):
         return False
@@ -691,7 +699,7 @@ def start_card_payment(order, payment_method_id, return_url, config_signature=No
             or current.total <= 0
             or (current.expires and current.expires < timezone.now())
             or provider is None
-            or not stripe_provider_usable(provider, current.total)
+            or not stripe_provider_usable(provider, current.total, currency=current.currency)
         ):
             raise StripeCheckoutError("This order cannot be paid by Stripe.")
         public = card_public_config(provider)
@@ -742,7 +750,7 @@ def start_checkout(order, success_url, cancel_url, *, resume_only=False):
             or current.total <= 0
             or (current.expires and current.expires < timezone.now())
             or provider is None
-            or not stripe_provider_usable(provider, current.total)
+            or not stripe_provider_usable(provider, current.total, currency=current.currency)
         ):
             raise StripeCheckoutError("This order cannot be paid by Stripe.")
         attempt = current.stripe_checkouts.filter(state__in=UNRESOLVED_STRIPE_STATES).first()

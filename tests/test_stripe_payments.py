@@ -791,6 +791,19 @@ def test_nonzero_ticket_provider_fee_is_not_silently_ignored(stripe_event, strip
     assert not stripe_api.calls
 
 
+def test_ticket_limits_do_not_compare_different_currencies(stripe_event, stripe_api):
+    order = make_order(stripe_event)
+    order.currency = "JPY"
+    order.save(update_fields=["currency"])
+    stripe_event.settings.set("payment_stripe__total_min", "100.00")
+    assert "stripe" in usable_payment_providers(stripe_event, order.total, currency="EUR")
+    providers = usable_payment_providers(stripe_event, order.total, currency=order.currency)
+    assert "manual" in providers and "stripe" not in providers
+    with pytest.raises(StripeCheckoutError):
+        start_direct(order)
+    assert not stripe_api.intent_calls
+
+
 def test_stripe_limits_and_country_restrictions_fail_closed(stripe_event, stripe_api):
     stripe_event.settings.set("payment_stripe__total_max", "100.00")
     assert "stripe" not in usable_payment_providers(stripe_event, Decimal("150.00"))

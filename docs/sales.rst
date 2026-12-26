@@ -148,9 +148,10 @@ Exhibition orders can be paid by **Manual payment** or **Credit card via
 Stripe**. Enable and configure them under the event's Tickets payment
 settings, including the Stripe card method (and connected account, if
 applicable). Exhibition uses the same provider credentials and test/live
-mode; no second Stripe connection or setup is needed. Its orders, totals, payment history and stored currency are independent
-from ticket orders. If no supported enabled payment method is usable, the
-products page shows a warning.
+mode. No second Stripe connection is needed. Stripe charges the amount
+and currency saved on the Exhibition order. The Stripe account's settlement
+settings determine whether funds are converted before payout. If no
+supported payment method is usable, the products page shows a warning.
 
 For Stripe, the buyer selects the card method in the same payment choice
 step and enters their card details in the embedded Stripe Card Element,
@@ -199,9 +200,10 @@ Only Stripe's card method is supported. Exhibition does not yet implement
 ticket cart unlock codes, ticket-specific country restrictions or
 ticket-payment surcharges, so Stripe is not offered when these settings
 require unsupported behavior. The same enabled/web-channel, availability
-and min/max amount constraints apply to the Exhibition payment amount;
-where the underlying Stripe restriction relies on a Ticket subevent, the
-method is not offered. Stripe refunds are tracked separately in #443.
+and minimum or maximum amount constraints apply to Exhibition payments.
+If a Ticket amount limit is configured and the currencies differ, Stripe
+is unavailable because the limit is in the Ticket currency. The same applies
+to restrictions that require a Ticket subevent.
 
 Bank transfer used to be offered as well, but eventyay no longer provides it.
 An order placed with bank transfer before then can still be paid: the buyer

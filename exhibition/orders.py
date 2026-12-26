@@ -35,7 +35,7 @@ SUPPORTED_PAYMENT_PROVIDERS = ("manual", "stripe")
 FREE_PAYMENT_PROVIDER = "free"
 
 
-def usable_payment_providers(event, total=None):
+def usable_payment_providers(event, total=None, *, currency=None):
     """The event's enabled payment methods that exhibition orders can be paid with."""
     from .stripe_payments import STRIPE_PROVIDER, stripe_provider_usable
 
@@ -44,7 +44,7 @@ def usable_payment_providers(event, total=None):
         for identifier, provider in event.get_payment_providers().items()
         if identifier in SUPPORTED_PAYMENT_PROVIDERS
         and provider.is_enabled
-        and (identifier != STRIPE_PROVIDER or stripe_provider_usable(provider, total))
+        and (identifier != STRIPE_PROVIDER or stripe_provider_usable(provider, total, currency=currency))
     }
 
 

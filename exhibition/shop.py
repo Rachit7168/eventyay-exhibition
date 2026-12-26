@@ -1161,7 +1161,7 @@ class ShopOrderView(ShopOrderMixin, TemplateView):
         context["payment_instructions"] = payment_instructions(order)
         provider = self.request.event.get_payment_providers().get(order.payment_provider)
         context["payment_method"] = provider.public_name if provider else ""
-        providers = usable_payment_providers(self.request.event, order.total)
+        providers = usable_payment_providers(self.request.event, order.total, currency=order.currency)
         context["stripe_checkout_open"] = order.stripe_checkouts.filter(
             state=ExhibitionStripeCheckoutState.OPEN
         ).exists()
@@ -1197,7 +1197,7 @@ class ShopOrderPayChangeView(ShopOrderMixin, TemplateView):
 
     @cached_property
     def providers(self):
-        return usable_payment_providers(self.request.event, self.order.total)
+        return usable_payment_providers(self.request.event, self.order.total, currency=self.order.currency)
 
     def dispatch(self, request, *args, **kwargs):
         if self.order.has_unresolved_stripe_checkout:
