@@ -16,6 +16,7 @@ from eventyay.base.models.event import EventMetaProperty, EventMetaValue
 from i18nfield.strings import LazyI18nString
 from pypdf import PdfReader
 
+from exhibition import orders
 from exhibition.currency import ExhibitionCurrencyForm
 from exhibition.invoice import render_order_invoice_pdf
 from exhibition.models import (
@@ -26,6 +27,7 @@ from exhibition.models import (
     ExhibitorSettings,
     get_exhibition_currency,
     get_exhibition_currency_setting,
+    lock_exhibition_currency,
 )
 from exhibition.orders import ExhibitionOrderError, payment_instructions, place_exhibition_order
 from exhibition.shop import checkout_session_key
@@ -239,7 +241,7 @@ def test_upgrade_snapshot_preserves_existing_settings_and_orders(shop_event):
         unrelated = Event.objects.create(
             organizer=shop_event.organizer, name="Unused", slug="unused", date_from=shop_event.date_from, plugins=""
         )
-        migration = import_module("exhibition.migrations.0048_exhibition_general_and_currency")
+        migration = import_module("exhibition.migrations.0050_exhibition_general_and_currency")
         migration.snapshot_exhibition_settings(apps, SimpleNamespace(connection=SimpleNamespace(alias="default")))
         assert get_exhibition_currency(shop_event) == "EUR"
         assert get_exhibition_currency(other) == "GBP"
@@ -249,9 +251,9 @@ def test_upgrade_snapshot_preserves_existing_settings_and_orders(shop_event):
 
 
 @pytest.mark.django_db
-def test_combined_migration_upgrades_populated_0047_database(shop_event):
-    previous = ("exhibition", "0047_exhibitionproduct_picture")
-    target = ("exhibition", "0048_exhibition_general_and_currency")
+def test_combined_migration_upgrades_populated_0049_database(shop_event):
+    previous = ("exhibition", "0049_exhibitionorderposition_organization")
+    target = ("exhibition", "0050_exhibition_general_and_currency")
     with scopes_disabled():
         settings = ExhibitorSettings.objects.create(
             event=shop_event, call_enabled=True, device_default_count=4, paid_voucher_default_count=3
@@ -268,14 +270,15 @@ def test_combined_migration_upgrades_populated_0047_database(shop_event):
         with connection.cursor() as cursor:
             cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes("exhibition")
         executor.migrate([previous])
         try:
             assert "exhibition_exhibitioncurrency" not in connection.introspection.table_names()
         finally:
             # Restore the latest schema even if a pre-upgrade assertion fails.
             executor = MigrationExecutor(connection)
-            executor.migrate([target])
-        assert MigrationExecutor(connection).loader.graph.leaf_nodes("exhibition") == [target]
+            executor.migrate(latest)
+        assert target in MigrationExecutor(connection).loader.applied_migrations
         settings.refresh_from_db()
         order.refresh_from_db()
         shop_event.refresh_from_db()
@@ -321,8 +324,6 @@ def test_public_checkout_rejects_missing_stale_and_legacy_currency_tokens(shop_e
 @pytest.mark.django_db
 @pytest.mark.parametrize("public", [True, False])
 def test_order_rechecks_sales_channel_after_currency_lock(shop_event, monkeypatch, public):
-    from exhibition import orders
-    from exhibition.models import lock_exhibition_currency
 
     with scopes_disabled():
         settings = ExhibitorSettings.objects.create(event=shop_event)

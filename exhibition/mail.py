@@ -19,8 +19,11 @@ from django.utils import timezone
 from django.utils.html import escape
 from django.utils.translation import gettext, gettext_lazy as _lazy, gettext_noop, ngettext, override
 from eventyay.base.models import PriceModeChoices
-from eventyay.base.services.mail import mail
+from eventyay.base.services.mail import expand_email_variable_chips, mail
+from eventyay.base.templatetags.rich_text import is_tiptap_email_html
 from i18nfield.strings import LazyI18nString
+
+from .models import exhibition_general_settings
 
 logger = logging.getLogger(__name__)
 
@@ -414,8 +417,6 @@ ROLE_PLACEHOLDER_CONTEXT = {
 
 def exhibition_metadata_context(event):
     """Use the Exhibition values for the same meta_* names offered by Tickets."""
-    from .models import exhibition_general_settings
-
     return {f"meta_{name}": value for name, value in exhibition_general_settings(event).exhibition_metadata.items()}
 
 
@@ -477,9 +478,6 @@ def recipient_locale(event, user=None):
 
 def _render(text, context, locale, *, preserve_missing=False):
     """Localise text and substitute the Exhibition-scoped placeholders."""
-    from eventyay.base.services.mail import expand_email_variable_chips
-    from eventyay.base.templatetags.rich_text import is_tiptap_email_html
-
     localized = str(LazyI18nString(text).localize(locale)) if locale else str(text)
     values = dict(context)
     metadata = {key: value for key, value in values.items() if key.startswith("meta_")}
