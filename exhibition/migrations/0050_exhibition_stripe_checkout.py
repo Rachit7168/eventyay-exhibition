@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('exhibition', '0047_exhibitionproduct_picture'),
+        ('exhibition', '0049_exhibitionorderposition_organization'),
     ]
 
     operations = [

@@ -272,7 +272,7 @@ def test_public_stripe_checkout_and_verified_return(stripe_event, stripe_api, dj
         assert "stripe" in usable_payment_providers(stripe_event, booth.price)
         ticket_order_count = Order.objects.count()
     client = Client()
-    client.post(url(stripe_event, "shop"), {"product": [booth.pk]})
+    client.post(url(stripe_event, "shop"), {"currency": stripe_event.currency, "product": [booth.pk]})
     client.post(
         url(stripe_event, "shop.checkout.details"),
         {"name": "Ada", "organization_name": "Example", "email": "ada@example.invalid"},
@@ -818,6 +818,26 @@ def test_organizer_checkout_cancellation_needs_change_permission(stripe_event, s
     client.force_login(changer)
     assert client.post(endpoint).status_code == 302
     assert order.stripe_checkouts.get().state == State.EXPIRED
+
+
+def test_direct_card_preserves_order_currency_and_connect_destination(stripe_event, stripe_api):
+    stripe_event.settings.set("payment_stripe_connect_client_id", "ca_test")
+    stripe_event.settings.set("payment_stripe_connect_user_id", "acct_test")
+    stripe_event.settings.set("payment_stripe_connect_test_secret_key", "sk_test_connect_not_real")
+    stripe_event.settings.set("payment_stripe_connect_destination", "acct_destination")
+    order = make_order(stripe_event)
+    order.currency = "JPY"
+    order.save(update_fields=["currency"])
+    start_direct(order)
+    call = stripe_api.intent_calls[0]
+    assert (call["amount"], call["currency"]) == (150, "jpy")
+    assert call["stripe_account"] == "acct_test"
+    assert call["transfer_data"] == {"destination": "acct_destination"}
+    stripe_api.succeed_intent("pi_test_1")
+    reconcile_order_checkout(order)
+    assert order.status == ExhibitionOrderStatus.PAID
+    assert order.currency == "JPY"
+    assert stripe_event.currency == "EUR"
 
 
 def test_direct_card_retry_sca_and_verified_cancellation(stripe_event, stripe_api):
