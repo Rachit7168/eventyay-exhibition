@@ -34,7 +34,6 @@ from eventyay.control.permissions import EventPermissionRequiredMixin
 from eventyay.control.views import CreateView, PaginationMixin, UpdateView
 
 from . import mail as mail_helpers
-from .currency import ExhibitionCurrencyForm
 from .exports import EXPORT_FORMAT_XLSX, EXPORT_FORMATS, OrganizationsExporter, RequestsExporter
 from .filters import (
     EmailFilterForm,
@@ -532,6 +531,9 @@ class SettingsView(EventPermissionRequiredMixin, ListView):
 
         The caller must hold an atomic transaction when for_update is True.
         """
+        # Importing core event forms during plugin initialization loads CFP phrases too early.
+        from .currency import ExhibitionCurrencyForm
+
         currency_setting = (
             lock_exhibition_currency(self.request.event)
             if for_update
