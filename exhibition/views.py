@@ -114,6 +114,10 @@ from .models import (
     LOG_REQUEST_CHANGED,
     LOG_REQUEST_EMAILED,
     LOG_SETTINGS_CHANGED,
+    LOG_TAX_RULE_ADDED,
+    LOG_TAX_RULE_CHANGED,
+    LOG_TAX_RULE_DELETED,
+    LOG_TAX_SETTINGS_CHANGED,
     ORDER_DEFAULT_FIELD_KEYS,
     QUESTION_OPTION_VARIANTS,
     REQUEST_DEFAULT_FIELD_KEYS,
@@ -2460,13 +2464,13 @@ class ExhibitionTaxRuleListView(ExhibitionTaxRuleMixin, ListView):
 
     def post(self, request, *args, **kwargs):
         with transaction.atomic():
-            settings, _ = ExhibitorSettings.objects.select_for_update().get_or_create(event=request.event)
+            settings, _created = ExhibitorSettings.objects.select_for_update().get_or_create(event=request.event)
             form = ExhibitionTaxSettingsForm(request.POST, instance=settings)
             if form.is_valid():
                 form.save()
                 if form.has_changed():
                     settings.log_action(
-                        "exhibition.tax.settings.changed",
+                        LOG_TAX_SETTINGS_CHANGED,
                         data=dict(form.cleaned_data),
                         user=request.user,
                     )
@@ -2494,7 +2498,7 @@ class ExhibitionTaxRuleCreateView(ExhibitionTaxRuleFormMixin, CreateView):
     def form_valid(self, form):
         form.instance.event = self.request.event
         response = super().form_valid(form)
-        self.object.log_action("exhibition.taxrule.added", data={"name": str(self.object.name)}, user=self.request.user)
+        self.object.log_action(LOG_TAX_RULE_ADDED, data={"name": str(self.object.name)}, user=self.request.user)
         messages.success(self.request, _("The new tax rule has been created."))
         return response
 
@@ -2504,9 +2508,7 @@ class ExhibitionTaxRuleEditView(ExhibitionTaxRuleFormMixin, UpdateView):
     def form_valid(self, form):
         response = super().form_valid(form)
         if form.has_changed():
-            self.object.log_action(
-                "exhibition.taxrule.changed", data={"changed": form.changed_data}, user=self.request.user
-            )
+            self.object.log_action(LOG_TAX_RULE_CHANGED, data={"changed": form.changed_data}, user=self.request.user)
         messages.success(self.request, _("Your changes have been saved."))
         return response
 
@@ -2527,7 +2529,7 @@ class ExhibitionTaxRuleDeleteView(ExhibitionTaxRuleMixin, DeleteView):
                 if not rule.allow_delete():
                     messages.error(self.request, _("The selected tax rule can not be deleted."))
                     return redirect(self.get_success_url())
-                rule.log_action("exhibition.taxrule.deleted", user=self.request.user)
+                rule.log_action(LOG_TAX_RULE_DELETED, user=self.request.user)
                 rule.delete()
         except RestrictedError:
             messages.error(self.request, _("The selected tax rule can not be deleted."))
