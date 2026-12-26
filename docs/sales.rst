@@ -25,7 +25,7 @@ product has:
   Products can also enable **Free price input** with an optional **Minimum
   price** (falling back to the product price when higher) and **Maximum price**
   so buyers enter what they want to pay (not supported for add-on products);
-- an optional **Sales tax** rule, selected from the event's tax settings.
+- an optional **Sales tax** rule, selected from Exhibition's tax settings.
   The configured prices (including variations and free-price input bounds)
   include or exclude tax according to this rule;
 - an optional category, which groups products on the public page, for example
@@ -85,11 +85,11 @@ Sponsorship without a booth   Yes          No
 Sales tax
 ---------
 
-Configure tax rules in the event's regular **Tax** settings, then select a
-rule in the exhibition product's **Price** section. The tax settings link
-opens the event's existing tax options; exhibition products do not create
-separate tax rules. Standard tax rates use the same calculation and rounding as Tickets. Fixed prices on the public
-Call for Exhibitors and in the checkout follow the event's net/gross display
+Configure rules in **Exhibition settings → Tax rules**, then select a
+rule in the exhibition product's **Price** section. Exhibition's rules and
+its net/gross display setting are independent of Tickets. Standard tax rates
+use the same calculation and currency rounding as Tickets. Fixed prices on
+the public Call for Exhibitors and in checkout follow Exhibition's display
 setting, including buyer-chosen free prices. Configured free-price bounds are
 converted to the displayed net or gross basis, and organizer custom price
 overrides use the gross basis, matching Tickets. The amount payable is always
@@ -104,11 +104,12 @@ previous orders. Products with no tax rule and historical orders are unchanged.
 Exhibition checkout does not yet collect a structured invoice country or
 verify VAT IDs. Rules using reverse charge or custom country-specific
 conditions are not supported and cannot be configured for exhibition products.
-If an existing rule is changed to use one of those features, checkout blocks
-affected products until the organizer selects a supported rule. Remove the
-rule from exhibition products before deleting it in the event's tax settings.
+Those options are unavailable in the Exhibition tax rule editor. Remove the
+rule from exhibition products before deleting it in Exhibition tax settings.
 Historical order positions retain immutable tax information even if the rule
-is later detached and deleted.
+is later detached and deleted. A change to the display basis on an open
+selection form, or a change in payable prices after a checkout review,
+requires the buyer to review the new values before placing an order.
 
 Limiting the number of booths
 -----------------------------

@@ -23,6 +23,7 @@ from .models import (
     ExhibitionProductVariation,
     ExhibitionWaitingListEntry,
     ExhibitionWaitingListException,
+    exhibition_display_net_prices,
     reserve_quota_capacity,
 )
 from .waitinglist import active_invite_for_code, trigger_assignment
@@ -171,6 +172,7 @@ def place_exhibition_order(
     variations=None,
     prices=None,
     price_basis=None,
+    expected_total=None,
     addons=None,
     name,
     email,
@@ -211,7 +213,7 @@ def place_exhibition_order(
 
     now = timezone.now()
     if price_basis is None:
-        price_basis = "net" if event.settings.display_net_prices else "gross"
+        price_basis = "net" if exhibition_display_net_prices(event) else "gross"
     if price_basis not in ("auto", "net", "gross"):
         raise ExhibitionOrderError(_("Please enter a valid price."))
     base_prices = []
@@ -258,6 +260,8 @@ def place_exhibition_order(
         product.validate_tax_rule()
     addon_prices = [product.calculate_tax(price) for _, product, price in addon_list]
     total = sum((price.gross for price in base_prices + addon_prices), Decimal("0.00"))
+    if expected_total is not None and expected_total != total:
+        raise ExhibitionOrderError(_("Prices have changed. Please review your order again before confirming."))
     # Organiser-created paid orders bypass approval; public and unpaid bookings do not.
     needs_approval = (not paid) and any(product.require_approval for product, _variation in all_items)
     providers = usable_payment_providers(event)

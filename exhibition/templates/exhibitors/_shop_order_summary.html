@@ -7,7 +7,7 @@
             <th scope="col">{% trans "Product" %}</th>
             <th scope="col">{% trans "Exhibition booth" %}</th>
             <th scope="col" class="text-right">
-                {% if tax_breakdown and event.settings.display_net_prices %}{% trans "Net price" %}
+                {% if tax_breakdown and display_net_prices %}{% trans "Net price" %}
                 {% elif tax_breakdown %}{% trans "Gross price" %}
                 {% else %}{% trans "Price" %}{% endif %}
             </th>
@@ -24,7 +24,12 @@
                 </td>
                 <td>{% if entry.product.includes_booth %}{% trans "Yes" %}{% else %}{% trans "No" %}{% endif %}</td>
                 <td class="text-right">
-                    {{ entry.price|money:event.currency }}
+                    {% if entry.original_price %}
+                        <del>{{ entry.original_price|money:event.currency }}</del>
+                        <ins>{{ entry.price|money:event.currency }}</ins>
+                    {% else %}
+                        {{ entry.price|money:event.currency }}
+                    {% endif %}
                     {% if entry.price and entry.product.shop_tax_label %}
                         <br><small>{{ entry.product.shop_tax_label }}</small>
                     {% endif %}
@@ -39,10 +44,10 @@
                     </td>
                     <td>{% if addon.product.includes_booth %}{% trans "Yes" %}{% else %}{% trans "No" %}{% endif %}</td>
                     <td class="text-right">
-                        {% if addon.price %}
-                            {{ addon.price|money:event.currency }}
-                            {% if addon.product.shop_tax_label %}<br><small>{{ addon.product.shop_tax_label }}</small>{% endif %}
-                        {% else %}{% trans "Free" %}{% endif %}
+                        {% if addon.original_price %}<del>{{ addon.original_price|money:event.currency }}</del> <ins>{% endif %}
+                        {% if addon.price %}{{ addon.price|money:event.currency }}{% else %}{% trans "Free" %}{% endif %}
+                        {% if addon.original_price %}</ins>{% endif %}
+                        {% if addon.price and addon.product.shop_tax_label %}<br><small>{{ addon.product.shop_tax_label }}</small>{% endif %}
                     </td>
                 </tr>
             {% endfor %}

@@ -1,6 +1,7 @@
 import json
 import logging
 import uuid
+from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, urlencode
 
@@ -8,6 +9,7 @@ from django.conf import settings as django_settings
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import PermissionDenied
+from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 from django.db.models import Count, Exists, F, Max, Min, OuterRef, Prefetch, Q
 from django.db.models.deletion import RestrictedError
@@ -29,6 +31,7 @@ from eventyay.common.utils.language import localize_event_text
 from eventyay.control.forms.filter import advanced_filter_count, advanced_filters_open_from_get
 from eventyay.control.permissions import EventPermissionRequiredMixin
 from eventyay.control.views import CreateView, PaginationMixin, UpdateView
+from i18nfield.strings import LazyI18nString
 
 from . import mail as mail_helpers
 from .exports import EXPORT_FORMAT_XLSX, EXPORT_FORMATS, OrganizationsExporter, RequestsExporter
@@ -68,6 +71,8 @@ from .forms import (
     ExhibitionRequestReviewForm,
     ExhibitionRequestReviewNotesForm,
     ExhibitionRequestSocialLinkFormSet,
+    ExhibitionTaxRuleForm,
+    ExhibitionTaxSettingsForm,
     ExhibitorDeviceDefaultsForm,
     ExhibitorDeviceProvisionForm,
     ExhibitorExtraLinkFormSet,
@@ -135,11 +140,13 @@ from .models import (
     ExhibitionQuotaExceeded,
     ExhibitionRequest,
     ExhibitionRequestState,
+    ExhibitionTaxRule,
     ExhibitorDevice,
     ExhibitorInfo,
     ExhibitorSettings,
     ExhibitorVoucher,
     SponsorGroup,
+    exhibition_display_net_prices,
     get_next_sponsor_group_level,
     storable_request_field_settings,
 )
@@ -1026,6 +1033,7 @@ class PublicCallView(PublicCallEnabledMixin, TemplateView):
         selected_variations = {str(pk) for pk in cart_variations if pk}
         context["selected_variations"] = selected_variations
         basis = cart_price_basis(cart)
+        context["price_basis"] = "net" if exhibition_display_net_prices(self.request.event) else "gross"
         for product in self.packages:
             selected_price = selected_prices.get((product.pk, None))
             product.initial_price = (
@@ -1033,6 +1041,8 @@ class PublicCallView(PublicCallEnabledMixin, TemplateView):
                 if selected_price is not None
                 else product.shop_min_price
             )
+            if product.free_price:
+                product.display_original_price = product.original_price_for_display(product.initial_price)
             for variation in getattr(product, "shop_variations", []):
                 selected_price = selected_prices.get((product.pk, variation.pk))
                 variation.initial_price = (
@@ -1040,6 +1050,10 @@ class PublicCallView(PublicCallEnabledMixin, TemplateView):
                     if selected_price is not None
                     else variation.shop_min_price
                 )
+                if product.free_price and variation.sales_state == "active":
+                    variation.display_original_price = product.original_price_for_display(
+                        variation.initial_price, variation
+                    )
             product.has_selected_variation = any(
                 str(variation.pk) in selected_variations for variation in getattr(product, "shop_variations", [])
             )
@@ -2115,6 +2129,19 @@ class ExhibitionProductReorderView(PositionReorderMixin):
 
 
 class ExhibitionProductFormMixin(ExhibitionProductMixin):
+    @contextmanager
+    def product_save_transaction(self, form):
+        uploaded = isinstance(form.cleaned_data.get("picture"), UploadedFile)
+        saved = False
+        try:
+            with transaction.atomic():
+                yield
+            saved = True
+        finally:
+            picture = form.instance.picture
+            if not saved and uploaded and picture and picture._committed:
+                picture.storage.delete(picture.name)
+
     model = ExhibitionProduct
     form_class = ExhibitionProductForm
     template_name = "exhibitors/product_form.html"
@@ -2328,7 +2355,7 @@ class ExhibitionProductCreateView(ExhibitionProductFormMixin, CreateView):
     def form_valid(self, form):
         form.instance.event = self.request.event
         blocked = False
-        with transaction.atomic():
+        with self.product_save_transaction(form):
             if not self._lock_and_check_addon_variations(form):
                 blocked = True
             else:
@@ -2357,7 +2384,7 @@ class ExhibitionProductEditView(ExhibitionProductFormMixin, UpdateView):
     def form_valid(self, form):
         blocked = False
         try:
-            with transaction.atomic():
+            with self.product_save_transaction(form):
                 if not self._lock_and_check_addon_variations(form):
                     blocked = True
                 else:
@@ -2409,6 +2436,104 @@ class ExhibitionProductDeleteView(ExhibitionProductMixin, DeleteView):
             user=self.request.user,
         )
         return super().form_valid(form)
+
+
+class ExhibitionTaxRuleMixin(EventPermissionRequiredMixin):
+    permission = "can_change_event_settings"
+
+    def get_queryset(self):
+        return ExhibitionTaxRule.objects.filter(event=self.request.event)
+
+    def get_success_url(self):
+        return reverse("plugins:exhibition:settings.tax", kwargs=event_kwargs(self.request.event))
+
+
+class ExhibitionTaxRuleListView(ExhibitionTaxRuleMixin, ListView):
+    template_name = "exhibitors/tax_index.html"
+    context_object_name = "taxrules"
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        settings = ExhibitorSettings.objects.filter(event=self.request.event).first()
+        context["settings_form"] = kwargs.get("settings_form") or ExhibitionTaxSettingsForm(instance=settings)
+        return context
+
+    def post(self, request, *args, **kwargs):
+        with transaction.atomic():
+            settings, _ = ExhibitorSettings.objects.select_for_update().get_or_create(event=request.event)
+            form = ExhibitionTaxSettingsForm(request.POST, instance=settings)
+            if form.is_valid():
+                form.save()
+                if form.has_changed():
+                    settings.log_action(
+                        "exhibition.tax.settings.changed",
+                        data=dict(form.cleaned_data),
+                        user=request.user,
+                    )
+                messages.success(request, _("Your changes have been saved."))
+                return redirect(self.get_success_url())
+        self.object_list = self.get_queryset()
+        return self.render_to_response(self.get_context_data(settings_form=form))
+
+
+class ExhibitionTaxRuleFormMixin(ExhibitionTaxRuleMixin):
+    model = ExhibitionTaxRule
+    form_class = ExhibitionTaxRuleForm
+    template_name = "exhibitors/tax_edit.html"
+
+    def form_invalid(self, form):
+        messages.error(self.request, _("We could not save your changes. See below for details."))
+        return super().form_invalid(form)
+
+
+class ExhibitionTaxRuleCreateView(ExhibitionTaxRuleFormMixin, CreateView):
+    def get_initial(self):
+        return {"name": LazyI18nString.from_gettext(_("VAT"))}
+
+    @transaction.atomic
+    def form_valid(self, form):
+        form.instance.event = self.request.event
+        response = super().form_valid(form)
+        self.object.log_action("exhibition.taxrule.added", data={"name": str(self.object.name)}, user=self.request.user)
+        messages.success(self.request, _("The new tax rule has been created."))
+        return response
+
+
+class ExhibitionTaxRuleEditView(ExhibitionTaxRuleFormMixin, UpdateView):
+    @transaction.atomic
+    def form_valid(self, form):
+        response = super().form_valid(form)
+        if form.has_changed():
+            self.object.log_action(
+                "exhibition.taxrule.changed", data={"changed": form.changed_data}, user=self.request.user
+            )
+        messages.success(self.request, _("Your changes have been saved."))
+        return response
+
+
+class ExhibitionTaxRuleDeleteView(ExhibitionTaxRuleMixin, DeleteView):
+    model = ExhibitionTaxRule
+    template_name = "exhibitors/tax_delete.html"
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["possible"] = self.object.allow_delete()
+        return context
+
+    def form_valid(self, form):
+        try:
+            with transaction.atomic():
+                rule = self.get_queryset().select_for_update().get(pk=self.object.pk)
+                if not rule.allow_delete():
+                    messages.error(self.request, _("The selected tax rule can not be deleted."))
+                    return redirect(self.get_success_url())
+                rule.log_action("exhibition.taxrule.deleted", user=self.request.user)
+                rule.delete()
+        except RestrictedError:
+            messages.error(self.request, _("The selected tax rule can not be deleted."))
+        else:
+            messages.success(self.request, _("The selected tax rule has been deleted."))
+        return redirect(self.get_success_url())
 
 
 class ExhibitionProductCategoryMixin(EventPermissionRequiredMixin):

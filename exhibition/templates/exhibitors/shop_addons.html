@@ -80,7 +80,13 @@
                                                         {% elif cat_group.rule.price_included %}
                                                             <span class="text-success font-weight-bold">{% trans "Free" %}</span>
                                                         {% else %}
-                                                            <strong>{{ prod.shop_price|money:event.currency }}{% if prod.shop_tax_label %} <small>{{ prod.shop_tax_label }}</small>{% endif %}</strong>
+                                                            {% if prod.display_original_price %}
+                                                                <del>{{ prod.display_original_price|money:event.currency }}</del>
+                                                                <ins>{{ prod.shop_price|money:event.currency }}</ins>
+                                                            {% else %}
+                                                                <strong>{{ prod.shop_price|money:event.currency }}</strong>
+                                                            {% endif %}
+                                                            {% if prod.shop_tax_label %}<small>{{ prod.shop_tax_label }}</small>{% endif %}
                                                         {% endif %}
                                                     </span>
                                                 </label>
@@ -111,6 +117,9 @@
                                                                 <span class="label label-danger">{% trans "Sold out" %}</span>
                                                             {% elif cat_group.rule.price_included %}
                                                                 <span class="text-success font-weight-bold">{% trans "Free" %}</span>
+                                                            {% elif prod.display_original_price %}
+                                                                <del>{{ prod.display_original_price|money:event.currency }}</del>
+                                                                <ins>{{ prod.shop_price|money:event.currency }}</ins>
                                                             {% else %}
                                                                 {{ prod.shop_price|money:event.currency }}{% if prod.shop_tax_label %} <small>{{ prod.shop_tax_label }}</small>{% endif %}
                                                             {% endif %}

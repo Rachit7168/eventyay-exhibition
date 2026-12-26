@@ -22,6 +22,8 @@ from exhibition.models import (
     ExhibitionProductAddOn,
     ExhibitionProductCategory,
     ExhibitionProductVariation,
+    ExhibitionTaxRule,
+    ExhibitorSettings,
 )
 from exhibition.orders import place_exhibition_order
 from exhibition.shop import checkout_session_key
@@ -38,9 +40,20 @@ def url(event, name, **kwargs):
 
 
 def rule(event, includes_tax=True, rate="20.00", **kwargs):
+    return ExhibitionTaxRule.objects.create(
+        event=event, name={"en": "VAT"}, rate=Decimal(rate), price_includes_tax=includes_tax, **kwargs
+    )
+
+
+def ticket_rule(event, includes_tax=True, rate="20.00", **kwargs):
     return TaxRule.objects.create(
         event=event, name={"en": "VAT"}, rate=Decimal(rate), price_includes_tax=includes_tax, **kwargs
     )
+
+
+def set_net(event, value):
+    ExhibitorSettings.objects.update_or_create(event=event, defaults={"display_net_prices": value})
+    event._exhibition_display_net_prices = value
 
 
 def product(event, tax_rule=None, price="100.00", **kwargs):
@@ -110,34 +123,40 @@ def test_untaxed_products_and_existing_position_defaults(event):
 
 
 @pytest.mark.django_db
-def test_tax_rule_form_is_event_scoped_and_rejects_country_dependent_rules(event):
+def test_tax_rule_form_is_event_scoped_and_independent_from_tickets(event):
     with scopes_disabled():
         own_rule = rule(event)
         foreign_event = Event.objects.create(
             organizer=event.organizer, name="Other", slug="other", live=True, date_from=now()
         )
         foreign_rule = rule(foreign_event)
-        unsupported = rule(event, eu_reverse_charge=True, home_country="DE")
-        custom = rule(event, custom_rules='[{"action": "block"}]')
+        ticket_only = ticket_rule(event, eu_reverse_charge=True, home_country="DE")
 
         form = ExhibitionProductForm(data={**FORM_DATA, "tax_rule": own_rule.pk}, event=event)
         assert form.is_valid(), form.errors
         form.instance.event = event
         assert form.save().tax_rule_id == own_rule.pk
-        for invalid in [foreign_rule, unsupported, custom]:
+        assert form.fields["tax_rule"].queryset.model is ExhibitionTaxRule
+        assert not form.fields["tax_rule"].queryset.filter(pk=foreign_rule.pk).exists()
+        ticket_only.delete()
+        assert ExhibitionTaxRule.objects.filter(pk=own_rule.pk).exists()
+        for invalid in [foreign_rule]:
             form = ExhibitionProductForm(data={**FORM_DATA, "tax_rule": invalid.pk}, event=event)
             assert not form.is_valid()
             assert "tax_rule" in form.errors
 
 
 @pytest.mark.django_db
-def test_rule_changed_to_country_dependent_prevents_placing_order(event):
+def test_foreign_rule_prevents_placing_order(event):
     with scopes_disabled():
         enable_plugin(event)
         vat = rule(event)
         item = product(event, vat)
-        vat.custom_rules = '[{"action": "block"}]'
-        vat.save()
+        foreign_event = Event.objects.create(
+            organizer=event.organizer, name="Other", slug="other", live=True, date_from=now()
+        )
+        item.tax_rule = rule(foreign_event)
+        item.save()
         with pytest.raises(ExhibitionOrderError, match="unsupported tax rule"):
             place_exhibition_order(event, [item], payment_provider="manual", **CUSTOMER)
         assert not ExhibitionOrder.objects.filter(event=event).exists()
@@ -148,7 +167,7 @@ def test_free_price_variation_and_paid_and_included_addons_are_taxed(event):
     with scopes_disabled():
         enable_plugin(event)
         vat = rule(event, includes_tax=False)
-        event.settings.set("display_net_prices", True)
+        set_net(event, True)
         base = product(event, vat, free_price=True)
         variation = ExhibitionProductVariation.objects.create(
             product=base, value={"en": "Large"}, price=Decimal("150.00")
@@ -185,7 +204,7 @@ def test_free_price_variation_and_paid_and_included_addons_are_taxed(event):
 def test_public_checkout_uses_gross_total_and_displays_tax_breakdown(event, display_net):
     with scopes_disabled():
         enable_plugin(event)
-        event.settings.set("display_net_prices", display_net)
+        set_net(event, display_net)
         item = product(event, rule(event, includes_tax=False))
         assert item.shop_price == Decimal("100" if display_net else "120")
     client = Client()
@@ -204,7 +223,12 @@ def test_public_checkout_uses_gross_total_and_displays_tax_breakdown(event, disp
     assert confirm.context["net_total"] == Decimal("100")
     assert confirm.context["summary_entries"][0]["price"] == Decimal("100" if display_net else "120")
     assert ("plus 20% VAT" if display_net else "incl. 20% VAT") in confirm.content.decode()
-    assert client.post(url(event, "shop.checkout.confirm")).status_code == 302
+    assert (
+        client.post(
+            url(event, "shop.checkout.confirm"), {"checkout_quote": confirm.context["checkout_quote"]}
+        ).status_code
+        == 302
+    )
 
     with scopes_disabled():
         order = ExhibitionOrder.objects.get(event=event)
@@ -269,15 +293,12 @@ def test_tax_delete_view_keeps_rule_used_by_exhibition_product(event):
         team.members.add(user)
     client = Client()
     client.force_login(user)
-    delete_url = reverse(
-        "control:event.settings.tax.delete",
-        kwargs={"organizer": event.organizer.slug, "event": event.slug, "rule": vat.pk},
-    )
+    delete_url = url(event, "settings.tax.delete", pk=vat.pk)
     response = client.post(delete_url, follow=True)
     assert response.status_code == 200
     assert "can not be deleted" in response.content.decode()
     with scopes_disabled():
-        assert TaxRule.objects.filter(pk=vat.pk).exists()
+        assert ExhibitionTaxRule.objects.filter(pk=vat.pk).exists()
         item.refresh_from_db()
         assert item.tax_rule_id == vat.pk
 
@@ -301,11 +322,15 @@ def test_paid_taxed_invoice_displays_original_net_and_tax(event):
 def test_exhibition_price_and_bounds_match_ticket_get_price(event, include_tax, net_display):
     with scopes_disabled():
         enable_plugin(event)
-        event.settings.set("display_net_prices", net_display)
+        set_net(event, net_display)
         vat = rule(event, includes_tax=include_tax)
         bounds = {"free_price": True, "free_price_min": Decimal("120"), "free_price_max": Decimal("200")}
         ticket = Product.objects.create(
-            event=event, name={"en": "Ticket"}, default_price=Decimal("100"), tax_rule=vat, **bounds
+            event=event,
+            name={"en": "Ticket"},
+            default_price=Decimal("100"),
+            tax_rule=ticket_rule(event, includes_tax=include_tax),
+            **bounds,
         )
         booth = product(event, vat, **bounds)
         basis = "net" if net_display else "gross"
@@ -329,21 +354,31 @@ def test_exhibition_price_and_bounds_match_ticket_get_price(event, include_tax, 
 def test_public_free_price_follows_display_basis_and_retains_it_in_cart(event):
     with scopes_disabled():
         enable_plugin(event)
-        event.settings.set("display_net_prices", False)
+        set_net(event, False)
         item = product(event, rule(event, includes_tax=False), free_price=True, free_price_min=Decimal("100"))
     client = Client()
     listing = client.get(url(event, "public_call"))
     assert 'min="120.00"' in listing.content.decode()
-    assert client.post(url(event, "shop"), {"product": item.pk, f"price_{item.pk}": "119.99"}).status_code == 302
+    assert (
+        client.post(
+            url(event, "shop"), {"product": item.pk, f"price_{item.pk}": "119.99", "price_basis": "gross"}
+        ).status_code
+        == 302
+    )
     assert not client.session.get(checkout_session_key(event), {}).get("prices")
-    assert client.post(url(event, "shop"), {"product": item.pk, f"price_{item.pk}": "150.00"}).status_code == 302
+    assert (
+        client.post(
+            url(event, "shop"), {"product": item.pk, f"price_{item.pk}": "150.00", "price_basis": "gross"}
+        ).status_code
+        == 302
+    )
     cart = client.session[checkout_session_key(event)]
     assert cart["prices"] == ["150.00"]
     assert cart["price_basis"] == "gross"
 
     # The display preference changes, but the already chosen amount should not be silently reinterpreted.
     with scopes_disabled():
-        event.settings.set("display_net_prices", True)
+        set_net(event, True)
     listing = client.get(url(event, "public_call"))
     assert 'value="125.00"' in listing.content.decode()
     assert client.post(url(event, "shop.checkout.details"), CUSTOMER).url == url(event, "shop.checkout.payment")
@@ -354,7 +389,12 @@ def test_public_free_price_follows_display_basis_and_retains_it_in_cart(event):
     assert confirm.context["total"] == Decimal("150")
     assert confirm.context["net_total"] == Decimal("125")
     assert confirm.context["summary_entries"][0]["price"] == Decimal("125")
-    assert client.post(url(event, "shop.checkout.confirm")).status_code == 302
+    assert (
+        client.post(
+            url(event, "shop.checkout.confirm"), {"checkout_quote": confirm.context["checkout_quote"]}
+        ).status_code
+        == 302
+    )
     with scopes_disabled():
         order = ExhibitionOrder.objects.get(event=event)
         assert order.total == Decimal("150")
@@ -365,9 +405,11 @@ def test_public_free_price_follows_display_basis_and_retains_it_in_cart(event):
 def test_organizer_free_price_is_gross_like_ticket_forced_custom_price(event):
     with scopes_disabled():
         enable_plugin(event)
-        event.settings.set("display_net_prices", True)
+        set_net(event, True)
         vat = rule(event, includes_tax=False)
-        ticket = Product.objects.create(event=event, name={"en": "Ticket"}, default_price=100, tax_rule=vat)
+        ticket = Product.objects.create(
+            event=event, name={"en": "Ticket"}, default_price=100, tax_rule=ticket_rule(event, includes_tax=False)
+        )
         booth = product(event, vat, free_price=True)
         form = ExhibitionOrderPricesForm(event=event, line_items=[(booth, None)])
         assert form.fields[f"price_{booth.pk}"].initial == Decimal("120")
@@ -379,3 +421,153 @@ def test_organizer_free_price_is_gross_like_ticket_forced_custom_price(event):
         assert actual.total == expected.gross
         assert actual.net_total == expected.net
         assert actual.tax_total == expected.tax
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+def test_tax_settings_crud_isolated_from_ticket_rules(event):
+    with scopes_disabled():
+        enable_plugin(event)
+        event.settings.set("display_net_prices", False)
+        core = ticket_rule(event, rate="7.00")
+        user = User.objects.create_user(email="tax-admin@example.com", password="secret")
+        team = event.organizer.teams.create(name="Organizer", all_events=True, can_change_event_settings=True)
+        team.members.add(user)
+    client = Client()
+    client.force_login(user)
+    assert client.get(url(event, "settings.tax")).status_code == 200
+    assert client.post(url(event, "settings.tax"), {"display_net_prices": "on"}).status_code == 302
+    assert (
+        client.post(
+            url(event, "settings.tax.add"),
+            {
+                "name_0": "Exhibition VAT",
+                "rate": "12.50",
+                "price_includes_tax": "on",
+            },
+        ).status_code
+        == 302
+    )
+    with scopes_disabled():
+        vat = ExhibitionTaxRule.objects.get(event=event)
+        assert vat.rate == Decimal("12.50")
+        assert ExhibitorSettings.objects.get(event=event).display_net_prices
+        event.refresh_from_db()
+        assert not event.settings.display_net_prices
+        assert TaxRule.objects.filter(pk=core.pk, rate=Decimal("7")).exists()
+    assert client.get(url(event, "settings.tax.edit", pk=vat.pk)).status_code == 200
+    assert (
+        client.post(
+            url(event, "settings.tax.edit", pk=vat.pk),
+            {
+                "name_0": "Exhibition VAT",
+                "rate": "20",
+            },
+        ).status_code
+        == 302
+    )
+    assert client.post(url(event, "settings.tax.delete", pk=vat.pk)).status_code == 302
+    with scopes_disabled():
+        assert not ExhibitionTaxRule.objects.filter(pk=vat.pk).exists()
+        assert TaxRule.objects.filter(pk=core.pk).exists()
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+@pytest.mark.parametrize("variation", [False, True])
+def test_stale_catalog_price_basis_requires_fresh_selection(event, variation):
+    with scopes_disabled():
+        enable_plugin(event)
+        item = product(event, rule(event, includes_tax=False), free_price=True)
+        if variation:
+            option = ExhibitionProductVariation.objects.create(product=item, value={"en": "Large"}, price=100)
+    client = Client()
+    listing = client.get(url(event, "public_call"))
+    assert listing.context["price_basis"] == "gross"
+    with scopes_disabled():
+        set_net(event, True)
+    selection = (
+        {"variation": option.pk, f"price_{item.pk}_{option.pk}": "120.00"}
+        if variation
+        else {"product": item.pk, f"price_{item.pk}": "120.00"}
+    )
+    response = client.post(url(event, "shop"), {**selection, "price_basis": "gross"})
+    assert response.status_code == 302
+    assert not client.session.get(checkout_session_key(event), {}).get("products")
+    response = client.post(url(event, "shop"), {**selection, "price_basis": "net"})
+    assert response.status_code == 302
+    assert client.session[checkout_session_key(event)]["price_basis"] == "net"
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+def test_tax_change_requires_new_confirmation(event):
+    with scopes_disabled():
+        enable_plugin(event)
+        vat = rule(event, includes_tax=False, rate="10")
+        item = product(event, vat)
+    client = Client()
+    client.get(url(event, "public_call"))
+    client.post(url(event, "shop"), {"product": item.pk})
+    client.post(url(event, "shop.checkout.details"), CUSTOMER)
+    client.post(url(event, "shop.checkout.payment"), {"payment": "manual"})
+    confirm = client.get(url(event, "shop.checkout.confirm"))
+    assert confirm.context["total"] == Decimal("110")
+    with scopes_disabled():
+        vat.rate = Decimal("20")
+        vat.save()
+    response = client.post(url(event, "shop.checkout.confirm"), {"checkout_quote": confirm.context["checkout_quote"]})
+    assert response.url == url(event, "shop.checkout.confirm")
+    with scopes_disabled():
+        assert not ExhibitionOrder.objects.filter(event=event).exists()
+    fresh = client.get(url(event, "shop.checkout.confirm"))
+    assert fresh.context["total"] == Decimal("120")
+    client.post(url(event, "shop.checkout.confirm"), {"checkout_quote": fresh.context["checkout_quote"]})
+    with scopes_disabled():
+        assert ExhibitionOrder.objects.get(event=event).total == Decimal("120")
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+def test_tax_management_requires_permission_and_event_scope(event):
+    with scopes_disabled():
+        enable_plugin(event)
+        own_rule = rule(event)
+        other = Event.objects.create(
+            organizer=event.organizer, name="Other", slug="other-tax", live=True, date_from=now()
+        )
+        foreign_rule = rule(other)
+        manager = User.objects.create_user(email="tax-admin@example.com", password="secret")
+        reviewer = User.objects.create_user(email="read-only@example.com", password="secret")
+        team = event.organizer.teams.create(name="Tax managers", all_events=False, can_change_event_settings=True)
+        team.limit_events.add(event)
+        team.members.add(manager)
+        read_only = event.organizer.teams.create(name="Read-only", all_events=True, can_view_orders=True)
+        read_only.members.add(reviewer)
+    client = Client()
+    client.force_login(manager)
+    assert client.get(url(event, "settings.tax.edit", pk=own_rule.pk)).status_code == 200
+    assert client.get(url(event, "settings.tax.edit", pk=foreign_rule.pk)).status_code == 404
+    assert client.post(url(event, "settings.tax.delete", pk=foreign_rule.pk)).status_code == 404
+    client.force_login(reviewer)
+    assert client.get(url(event, "settings.tax")).status_code == 403
+    assert client.post(url(event, "settings.tax.delete", pk=own_rule.pk)).status_code == 403
+    with scopes_disabled():
+        assert ExhibitionTaxRule.objects.filter(pk=own_rule.pk).exists()
+        assert ExhibitionTaxRule.objects.filter(pk=foreign_rule.pk).exists()
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+def test_original_prices_use_the_same_net_gross_basis(event):
+    with scopes_disabled():
+        enable_plugin(event)
+        vat = rule(event, includes_tax=False)
+        booth = product(event, vat, price="100", original_price=Decimal("150"))
+        varied = product(event, vat, original_price=Decimal("200"))
+        option = ExhibitionProductVariation.objects.create(product=varied, value={"en": "Large"}, price=Decimal("120"))
+        assert booth.original_price_for_display(booth.shop_price) == Decimal("180")
+        assert varied.original_price_for_display(option.shop_price, option) == Decimal("240")
+        set_net(event, True)
+        assert booth.original_price_for_display(booth.shop_price) == Decimal("150")
+        assert varied.original_price_for_display(option.shop_price, option) == Decimal("200")

@@ -1,6 +1,7 @@
 import os
 import secrets
 import string
+import uuid
 from collections import defaultdict
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -23,7 +24,7 @@ from eventyay.base.decimal import round_decimal
 from eventyay.base.models import Device, Event, Voucher
 from eventyay.base.models.base import LoggedModel
 from eventyay.base.models.fields import MultiStringField
-from eventyay.base.models.tax import TaxedPrice, TaxRule
+from eventyay.base.models.tax import TaxedPrice
 from eventyay.common.utils.language import localize_event_text
 from i18nfield.fields import I18nCharField, I18nTextField
 from i18nfield.strings import LazyI18nString
@@ -120,6 +121,16 @@ LAYOUT_IMAGE_EXTENSIONS = ("png", "jpg", "jpeg", "webp")
 
 def exhibition_layout_path(instance, filename):
     return os.path.join("exhibitors", "layouts", str(instance.event_id), filename)
+
+
+def exhibition_product_picture_path(instance, filename):
+    """Use a public, unique name, independent of translated product names."""
+    return os.path.join(
+        "pub",
+        instance.event.organizer.slug,
+        instance.event.slug,
+        f"exhibition-product-{uuid.uuid4().hex}{os.path.splitext(filename)[1].lower()}",
+    )
 
 
 def request_file_path(instance, filename, file_type):
@@ -325,6 +336,14 @@ class ExhibitorGroup(models.TextChoices):
 
 class ExhibitorSettings(VoucherDefaultsMixin, LoggedModel):
     event = models.ForeignKey("base.Event", on_delete=models.CASCADE)
+    display_net_prices = models.BooleanField(
+        default=False,
+        db_default=False,
+        verbose_name=_("Show net prices instead of gross prices"),
+        help_text=_(
+            "Show prices excluding tax in the exhibition product selection. Payment totals always include tax."
+        ),
+    )
     paid_voucher_default_count = models.PositiveIntegerField(
         default=1,
         db_default=1,
@@ -1506,6 +1525,65 @@ def get_next_product_position(event):
     return (max_position if max_position is not None else -1) + 1
 
 
+class ExhibitionTaxRule(LoggedModel):
+    """A standard tax rule belonging exclusively to Exhibition."""
+
+    event = models.ForeignKey("base.Event", related_name="exhibition_tax_rules", on_delete=models.CASCADE)
+    name = I18nCharField(verbose_name=_("Name"), help_text=_('Should be short, e.g. "VAT"'), max_length=190)
+    rate = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        verbose_name=_("Tax rate"),
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    price_includes_tax = models.BooleanField(
+        verbose_name=_("The configured product prices include the tax amount"),
+        default=True,
+    )
+
+    class Meta:
+        ordering = ("event", "rate", "id")
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(rate__gte=0, rate__lte=100), name="exhibition_tax_rate_between_0_and_100"
+            ),
+        ]
+
+    def __str__(self):
+        label = _("incl. {rate}% {name}") if self.price_includes_tax else _("plus {rate}% {name}")
+        return label.format(rate=self.rate, name=localize_event_text(self.name))
+
+    def allow_delete(self):
+        return not self.products.exists()
+
+    def tax(self, base_price, *, base_price_is="auto", currency=None):
+        """Mirror the standard Tickets calculation without using a Ticket rule."""
+        rate = Decimal(self.rate)
+        currency = currency or self.event.currency
+        if not rate:
+            return TaxedPrice(gross=base_price, net=base_price, tax=Decimal("0"), rate=rate, name=self.name)
+        if base_price_is == "auto":
+            base_price_is = "gross" if self.price_includes_tax else "net"
+        if base_price_is == "gross":
+            gross = base_price
+            net = round_decimal(gross - gross * (1 - 100 / (100 + rate)), currency)
+        elif base_price_is == "net":
+            net = base_price
+            gross = round_decimal(net * (1 + rate / 100), currency)
+        else:
+            raise ValueError("Unknown base price type")
+        return TaxedPrice(gross=gross, net=net, tax=gross - net, rate=rate, name=self.name)
+
+
+def exhibition_display_net_prices(event):
+    # Cache the setting on the request-local event instance. Missing settings default to gross prices.
+    if not hasattr(event, "_exhibition_display_net_prices"):
+        event._exhibition_display_net_prices = bool(
+            ExhibitorSettings.objects.filter(event=event).values_list("display_net_prices", flat=True).first()
+        )
+    return event._exhibition_display_net_prices
+
+
 class ExhibitionProduct(LoggedModel):
     """An exhibition or sponsorship package the event sells.
 
@@ -1536,6 +1614,13 @@ class ExhibitionProduct(LoggedModel):
         null=True,
         blank=True,
     )
+    picture = models.ImageField(
+        verbose_name=_("Product picture"),
+        upload_to=exhibition_product_picture_path,
+        max_length=255,
+        blank=True,
+        null=True,
+    )
     price = models.DecimalField(
         verbose_name=_("Price"),
         max_digits=13,
@@ -1543,13 +1628,24 @@ class ExhibitionProduct(LoggedModel):
         default=0,
     )
     tax_rule = models.ForeignKey(
-        TaxRule,
+        ExhibitionTaxRule,
         on_delete=models.RESTRICT,
         null=True,
         blank=True,
-        related_name="exhibition_products",
+        related_name="products",
         verbose_name=_("Sales tax"),
         help_text=_("Only standard tax rules without reverse charge or custom country rules are supported."),
+    )
+    original_price = models.DecimalField(
+        verbose_name=_("Original price"),
+        blank=True,
+        null=True,
+        max_digits=13,
+        decimal_places=2,
+        help_text=_(
+            "If set, this will be displayed next to the current price to show that the current price is a "
+            "discounted one. This is just a cosmetic setting and will not actually impact pricing."
+        ),
     )
     free_price = models.BooleanField(
         default=False,
@@ -1693,9 +1789,7 @@ class ExhibitionProduct(LoggedModel):
         return min(remaining) if remaining else None
 
     def validate_tax_rule(self):
-        if self.tax_rule_id and (
-            self.tax_rule.event_id != self.event_id or self.tax_rule.eu_reverse_charge or self.tax_rule.has_custom_rules
-        ):
+        if self.tax_rule_id and (self.tax_rule.event_id != self.event_id):
             raise ExhibitionOrderError(
                 _("This exhibition product has an unsupported tax rule. Please contact the organizer.")
             )
@@ -1726,7 +1820,7 @@ class ExhibitionProduct(LoggedModel):
         if not self.tax_rule_id:
             return Decimal(price)
         taxed = self.calculate_tax(price, base_price_is=base_price_is)
-        return taxed.net if self.event.settings.display_net_prices else taxed.gross
+        return taxed.net if exhibition_display_net_prices(self.event) else taxed.gross
 
     @property
     def shop_min_price(self):
@@ -1741,12 +1835,27 @@ class ExhibitionProduct(LoggedModel):
         if not self.tax_rule_id or not self.tax_rule.rate:
             return ""
         label = (
-            _("plus %(rate)s%% %(tax)s") if self.event.settings.display_net_prices else _("incl. %(rate)s%% %(tax)s")
+            _("plus %(rate)s%% %(tax)s") if exhibition_display_net_prices(self.event) else _("incl. %(rate)s%% %(tax)s")
         )
         return label % {
             "rate": floatformat(self.tax_rule.rate, -2),
             "tax": localize_event_text(self.tax_rule.name) or _("taxes"),
         }
+
+    def original_price_for_display(self, price, variation=None):
+        """Return a cosmetic comparison price only when it is higher than the current price.
+
+        A variation's original price takes precedence over the product's original price,
+        which serves as the fallback for variations without their own comparison price.
+        """
+        original_price = (
+            variation.original_price if variation and variation.original_price is not None else self.original_price
+        )
+        if original_price is not None:
+            original_price = self.shop_display_price(original_price)
+            if price.is_finite() and original_price > price:
+                return original_price
+        return None
 
     MAX_FREE_PRICE = Decimal("100000000")
 
@@ -2160,6 +2269,10 @@ class ExhibitionOrder(LoggedModel):
         return group_tax_amounts(
             (position.tax_name, position.tax_rate, position.tax_value) for position in self.positions.all()
         )
+
+    @property
+    def display_net_prices(self):
+        return exhibition_display_net_prices(self.event)
 
     @property
     def tax_total(self):

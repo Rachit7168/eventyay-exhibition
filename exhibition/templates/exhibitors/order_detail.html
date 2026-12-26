@@ -143,7 +143,7 @@
                     <th>{% trans "Product" %}</th>
                     <th>{% trans "Product purpose" %}</th>
                     <th>{% trans "Includes exhibition booth" %}</th>
-                    <th class="text-right">{% if order.tax_breakdown and order.event.settings.display_net_prices %}{% trans "Net price" %}
+                    <th class="text-right">{% if order.tax_breakdown and order.display_net_prices %}{% trans "Net price" %}
                         {% elif order.tax_breakdown %}{% trans "Gross price" %}
                         {% else %}{% trans "Price" %}{% endif %}</th>
                 </tr>
@@ -158,13 +158,13 @@
                         </td>
                         <td>{{ position.get_purpose_display }}</td>
                         <td>{% if position.includes_booth %}{% trans "Yes" %}{% else %}{% trans "No" %}{% endif %}</td>
-                        <td class="text-right">{% if order.event.settings.display_net_prices and order.tax_breakdown %}
+                        <td class="text-right">{% if order.display_net_prices and order.tax_breakdown %}
                             {{ position.net_price|money:order.currency }}
                         {% elif position.price %}{{ position.price|money:order.currency }}{% else %}{% trans "Free" %}{% endif %}
                         {% if position.tax_rate and position.price %}
                             <br><small>
                                 {% trans "taxes" as fallback_tax_name %}
-                                {% if order.event.settings.display_net_prices %}
+                                {% if order.display_net_prices %}
                                     {% blocktrans trimmed with rate=position.tax_rate|floatformat:-2 taxname=position.tax_name|default:fallback_tax_name %}
                                         <strong>plus</strong> {{ rate }}% {{ taxname }}
                                     {% endblocktrans %}
