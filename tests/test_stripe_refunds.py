@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import stripe
 from django.apps import apps
 from django.test import Client, override_settings
 from django.urls import reverse
@@ -86,7 +87,7 @@ def _response(refund, *, state="pending", **overrides):
         "amount": 3500,
         "currency": "eur",
         "metadata": {"exhibition_refund": str(refund.request_id), "exhibition_order": str(refund.order_id)},
-        "livemode": False,
+        "object": "refund",
         "status": state,
         **overrides,
     }
@@ -98,7 +99,7 @@ def test_stripe_refund_stays_pending_until_verified_and_retrieves_existing_refun
     with scopes_disabled():
         assert stripe_refund_available(order)
         refund = _start(order)
-        create = Mock(return_value=_response(refund))
+        create = Mock(return_value=stripe.Refund.construct_from(_response(refund), "sk_test_only_mock"))
         retrieve = Mock(return_value=_response(refund, state="succeeded"))
         monkeypatch.setattr("stripe.Refund.create", create)
         monkeypatch.setattr("stripe.Refund.retrieve", retrieve)
@@ -129,6 +130,21 @@ def test_stripe_refund_stays_pending_until_verified_and_retrieves_existing_refun
         assert order.status == ExhibitionOrderStatus.PAID
         assert order.payment_reference == "pi_verified"
         assert config.call_args.args[0].pk == attempt.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("overrides", [{"object": "charge"}, {"livemode": True}, {"currency": "usd"}])
+def test_unexpected_refund_evidence_keeps_reservation(stripe_payment, monkeypatch, overrides):
+    order, _, _ = stripe_payment
+    with scopes_disabled():
+        refund = _start(order)
+        result = _response(refund, state="succeeded", **overrides)
+        monkeypatch.setattr(stripe.Refund, "create", Mock(return_value=result))
+        with pytest.raises(ExhibitionRefundError):
+            check_stripe_refund(refund)
+        refund.refresh_from_db()
+        assert refund.state == ExhibitionRefundState.PENDING
+        assert refund_summary(order)["available"] == Decimal("65")
 
 
 @pytest.mark.django_db
@@ -260,7 +276,7 @@ def test_stripe_refund_organizer_ui_submits_and_checks_provider_refund(stripe_pa
             "amount": kwargs["amount"],
             "metadata": kwargs["metadata"],
             "currency": "eur",
-            "livemode": False,
+            "object": "refund",
             "status": "pending",
         }
     )

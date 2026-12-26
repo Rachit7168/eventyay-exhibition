@@ -9,6 +9,7 @@ key and pending local reservation protect duplicate attempts.
 import logging
 from datetime import timedelta
 
+import stripe
 from django.apps import apps
 from django.db import transaction
 from django.utils import timezone
@@ -105,7 +106,6 @@ def _prepare(refund):
 
 
 def _remote_refund(refund, attempt, config, amount):
-    import stripe
 
     if refund.provider_refund_id:
         return stripe_object_to_dict(stripe.Refund.retrieve(refund.provider_refund_id, **config))
@@ -157,7 +157,10 @@ def _record_response(refund, attempt, data, amount, *, user):
             or data.get("amount") != amount
             or data.get("currency") != current.currency.lower()
             or data.get("metadata") != _metadata(current)
-            or data.get("livemode") is not attempt.livemode
+            # Stripe Refund objects omit livemode. _config_for_attempt already
+            # verifies the original account and mode before each request.
+            or data.get("object") != "refund"
+            or ("livemode" in data and data["livemode"] is not attempt.livemode)
         ):
             raise ExhibitionRefundError(
                 _("Stripe returned an unexpected result. The refund remains pending for review.")
@@ -187,7 +190,6 @@ def check_stripe_refund(refund, *, user=None):
     current, attempt, config, amount = _prepare(refund)
     if attempt is None:
         return current
-    import stripe
 
     try:
         data = _remote_refund(current, attempt, config, amount)
