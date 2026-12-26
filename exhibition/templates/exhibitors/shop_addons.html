@@ -117,11 +117,14 @@
                                                                 <span class="label label-danger">{% trans "Sold out" %}</span>
                                                             {% elif cat_group.rule.price_included %}
                                                                 <span class="text-success font-weight-bold">{% trans "Free" %}</span>
-                                                            {% elif prod.display_original_price %}
-                                                                <del>{{ prod.display_original_price|money:event.currency }}</del>
-                                                                <ins>{{ prod.shop_price|money:event.currency }}</ins>
                                                             {% else %}
-                                                                {{ prod.shop_price|money:event.currency }}{% if prod.shop_tax_label %} <small>{{ prod.shop_tax_label }}</small>{% endif %}
+                                                                {% if prod.display_original_price %}
+                                                                    <del>{{ prod.display_original_price|money:event.currency }}</del>
+                                                                    <ins>{{ prod.shop_price|money:event.currency }}</ins>
+                                                                {% else %}
+                                                                    {{ prod.shop_price|money:event.currency }}
+                                                                {% endif %}
+                                                                {% if prod.shop_tax_label %}<small>{{ prod.shop_tax_label }}</small>{% endif %}
                                                             {% endif %}
                                                         </td>
                                                         <td class="text-right">

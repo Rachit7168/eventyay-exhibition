@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -16,6 +16,7 @@ from .models import (
     LOG_ORDER_PLACED,
     ExhibitionOrder,
     ExhibitionOrderError,
+    ExhibitionOrderLimitError,
     ExhibitionOrderPosition,
     ExhibitionOrderStateError,
     ExhibitionOrderStatus,
@@ -24,6 +25,7 @@ from .models import (
     ExhibitionWaitingListEntry,
     ExhibitionWaitingListException,
     exhibition_display_net_prices,
+    order_size_error,
     reserve_quota_capacity,
 )
 from .waitinglist import active_invite_for_code, trigger_assignment
@@ -141,6 +143,12 @@ def resolve_public_addon_list(products, addon_list):
     return resolved
 
 
+def order_limit_errors(products):
+    """The min/max per order rules that a list of products, repeated once per unit, breaks."""
+    counts = Counter(products)
+    return [str(error) for product, count in counts.items() if (error := product.order_limit_error(count))]
+
+
 def normalize_order_items(products, variations=None):
     """Turn products plus an optional parallel variations list into ``(product, variation)`` pairs."""
     products = list(products)
@@ -256,6 +264,12 @@ def place_exhibition_order(
         addon_list = resolve_public_addon_list(products, addon_list)
 
     all_items = items + [(addon_prod, None) for _base_idx, addon_prod, _price in addon_list]
+    limit_errors = order_limit_errors([product for product, _variation in all_items])
+    size_error = order_size_error(len(items), addon_count=len(addon_list), apply_platform_limit=check_availability)
+    if size_error:
+        limit_errors.insert(0, str(size_error))
+    if limit_errors:
+        raise ExhibitionOrderLimitError(" ".join(limit_errors))
     for _base_idx, product, _price in addon_list:
         product.validate_tax_rule()
     addon_prices = [product.calculate_tax(price) for _, product, price in addon_list]

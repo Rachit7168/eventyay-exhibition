@@ -2,8 +2,11 @@ from decimal import Decimal
 from io import BytesIO
 
 import pytest
+from bs4 import BeautifulSoup
+from django.db import connection
 from django.db.models import RestrictedError
 from django.test import Client, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils.timezone import now
 from django_scopes import scopes_disabled
@@ -12,7 +15,7 @@ from eventyay.base.models.auth import User
 from eventyay.base.services.pricing import get_price
 from pypdf import PdfReader
 
-from exhibition.forms import ExhibitionOrderPricesForm, ExhibitionProductForm
+from exhibition.forms import ExhibitionOrderPricesForm, ExhibitionOrderProductsForm, ExhibitionProductForm
 from exhibition.invoice import render_order_invoice_pdf
 from exhibition.mail import order_product_list
 from exhibition.models import (
@@ -435,7 +438,20 @@ def test_tax_settings_crud_isolated_from_ticket_rules(event):
         team.members.add(user)
     client = Client()
     client.force_login(user)
-    assert client.get(url(event, "settings.tax")).status_code == 200
+
+    def assert_tax_settings_layout(response, *, has_rules):
+        assert response.status_code == 200
+        soup = BeautifulSoup(response.content, "html.parser")
+        assert len(soup.find_all(["h1", "h2"], string="Tax rules")) == 1
+        form = soup.select_one("form#exhibition-tax-settings")
+        assert form.select_one("input[name=display_net_prices]") is not None
+        assert len(form.select("button[type=submit]")) == 1
+        assert form.find_all(recursive=False)[-1].select_one("button.btn-save") is not None
+        assert form.select_one(f'a[href="{url(event, "settings.tax.add")}"]') is not None
+        assert (form.select_one("table.table-quotas") is not None) == has_rules
+        return form
+
+    assert_tax_settings_layout(client.get(url(event, "settings.tax")), has_rules=False)
     assert client.post(url(event, "settings.tax"), {"display_net_prices": "on"}).status_code == 302
     assert (
         client.post(
@@ -455,6 +471,10 @@ def test_tax_settings_crud_isolated_from_ticket_rules(event):
         event.refresh_from_db()
         assert not event.settings.display_net_prices
         assert TaxRule.objects.filter(pk=core.pk, rate=Decimal("7")).exists()
+    populated_form = assert_tax_settings_layout(client.get(url(event, "settings.tax")), has_rules=True)
+    assert populated_form.select_one("input[name=display_net_prices]").has_attr("checked")
+    for action in ("edit", "delete"):
+        assert populated_form.select_one(f'a[href="{url(event, f"settings.tax.{action}", pk=vat.pk)}"]') is not None
     assert client.get(url(event, "settings.tax.edit", pk=vat.pk)).status_code == 200
     assert (
         client.post(
@@ -571,3 +591,79 @@ def test_original_prices_use_the_same_net_gross_basis(event):
         set_net(event, True)
         assert booth.original_price_for_display(booth.shop_price) == Decimal("150")
         assert varied.original_price_for_display(option.shop_price, option) == Decimal("200")
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+@pytest.mark.parametrize("display_net", [True, False])
+@pytest.mark.parametrize("max_count", [1, 2])
+def test_discounted_addon_displays_tax_label(event, display_net, max_count):
+    with scopes_disabled():
+        enable_plugin(event)
+        set_net(event, display_net)
+        vat = rule(event, includes_tax=False)
+        base = product(event, vat)
+        category = ExhibitionProductCategory.objects.create(event=event, name={"en": "Extras"}, is_addon=True)
+        addon = product(event, vat, "50.00", category=category, original_price=Decimal("75"))
+        addon_rule = ExhibitionProductAddOn.objects.create(
+            base_product=base, addon_category=category, min_count=0, max_count=max_count
+        )
+    client = Client()
+    assert client.post(url(event, "shop"), {"product": [base.pk]}).url == url(event, "shop.checkout.addons")
+    response = client.get(url(event, "shop.checkout.addons"))
+    assert response.status_code == 200
+    soup = BeautifulSoup(response.content, "html.parser")
+    if max_count == 1:
+        choice = soup.select_one(f'input[name="addon_0_{addon_rule.pk}"][value="{addon.pk}"]').find_parent("label")
+    else:
+        choice = soup.select_one(f'input[name="addon_0_{addon_rule.pk}_{addon.pk}"]').find_parent("tr")
+    assert ("50.00" if display_net else "60.00") in choice.select_one("ins").get_text()
+    assert ("75.00" if display_net else "90.00") in choice.select_one("del").get_text()
+    assert ("plus 20% VAT" if display_net else "incl. 20% VAT") in choice.get_text()
+
+
+@pytest.mark.django_db
+def test_organizer_product_choices_share_event_tax_settings(event):
+    with scopes_disabled():
+        vat = rule(event, includes_tax=False)
+        ExhibitorSettings.objects.create(event=event, display_net_prices=True)
+        product(event, vat)
+        product(event, vat)
+        varied = product(event, vat)
+        ExhibitionProductVariation.objects.create(product=varied, value={"en": "Small"}, price=Decimal("50"))
+        ExhibitionProductVariation.objects.create(product=varied, value={"en": "Large"}, price=Decimal("60"))
+        with CaptureQueriesContext(connection) as captured:
+            form = ExhibitionOrderProductsForm(event=event)
+            labels = [str(field.label) for field in form.fields.values()]
+        assert len(labels) == 4
+        assert all("plus 20% VAT" in label for label in labels)
+        assert sum("exhibition_exhibitorsettings" in query["sql"] for query in captured) == 1
+        assert not any('FROM "base_event"' in query["sql"] for query in captured)
+
+
+@pytest.mark.django_db
+@override_settings(SITE_URL="https://testserver")
+def test_taxed_product_quantity_checkout_enforces_bounds_and_snapshots(event):
+    with scopes_disabled():
+        enable_plugin(event)
+        set_net(event, True)
+        booth = product(event, rule(event, includes_tax=False), min_per_order=2, max_per_order=3, free_price=True)
+    client = Client()
+    selection = {f"price_{booth.pk}": "125", "price_basis": "net"}
+    for quantity in ("1", "4"):
+        client.post(url(event, "shop"), {**selection, f"quantity_{booth.pk}": quantity})
+        assert not client.session.get(checkout_session_key(event), {}).get("products")
+    assert client.post(url(event, "shop"), {**selection, f"quantity_{booth.pk}": "3"}).url == url(
+        event, "shop.checkout.details"
+    )
+    assert client.session[checkout_session_key(event)]["products"] == [booth.pk] * 3
+    client.post(url(event, "shop.checkout.details"), CUSTOMER)
+    client.post(url(event, "shop.checkout.payment"), {"payment": "manual"})
+    confirmation = client.get(url(event, "shop.checkout.confirm"))
+    assert confirmation.context["total"] == Decimal("450")
+    assert confirmation.context["net_total"] == Decimal("375")
+    client.post(url(event, "shop.checkout.confirm"), {"checkout_quote": confirmation.context["checkout_quote"]})
+    with scopes_disabled():
+        order = ExhibitionOrder.objects.get(event=event)
+        assert order.total == Decimal("450")
+        assert order.positions.filter(price=Decimal("150"), tax_value=Decimal("25")).count() == 3

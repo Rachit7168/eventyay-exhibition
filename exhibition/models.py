@@ -10,8 +10,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator, MaxValueValidator, MinValueValidator
 from django.db import models, transaction
-from django.db.models import Count, F, Max, OuterRef, Q, Subquery
-from django.db.models.functions import Coalesce
+from django.db.models import Count, Exists, F, Max, OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, Greatest
 from django.template.defaultfilters import floatformat
 from django.utils import timezone
 from django.utils.crypto import get_random_string
@@ -25,6 +25,7 @@ from eventyay.base.models import Device, Event, Voucher
 from eventyay.base.models.base import LoggedModel
 from eventyay.base.models.fields import MultiStringField
 from eventyay.base.models.tax import TaxedPrice
+from eventyay.base.settings import GlobalSettingsObject
 from eventyay.common.utils.language import localize_event_text
 from i18nfield.fields import I18nCharField, I18nTextField
 from i18nfield.strings import LazyI18nString
@@ -1588,6 +1589,26 @@ def exhibition_display_net_prices(event):
     return event._exhibition_display_net_prices
 
 
+# Technical ceiling on the units in one order, add-ons included. It only matters when the platform sets no
+# limit, so a crafted request cannot make the checkout build an unbounded list of order positions.
+MAX_UNITS_PER_ORDER = 1000
+
+
+def platform_order_limit():
+    """The platform's "Maximum number of items per order", as in Tickets, or None when it is unlimited."""
+    return GlobalSettingsObject().settings.get("max_products_per_order", default=0, as_type=int) or None
+
+
+def order_size_error(count, *, addon_count=0, apply_platform_limit=True):
+    """Why an order cannot hold this many units, or None. Add-ons only count towards the technical ceiling."""
+    limit = platform_order_limit() if apply_platform_limit else None
+    if limit is None or count <= limit:
+        if count + addon_count <= MAX_UNITS_PER_ORDER:
+            return None
+        limit = MAX_UNITS_PER_ORDER
+    return _("You cannot select more than %(max)s products per order.") % {"max": limit}
+
+
 class ExhibitionProduct(LoggedModel):
     """An exhibition or sponsorship package the event sells.
 
@@ -1706,6 +1727,25 @@ class ExhibitionProduct(LoggedModel):
         help_text=_(
             "Sponsorships come with a booth unless you turn this off, for example for a purely "
             "digital package. Exhibition products always include one."
+        ),
+    )
+    min_per_order = models.PositiveIntegerField(
+        verbose_name=_("Minimum amount per order"),
+        null=True,
+        blank=True,
+        help_text=_(
+            "This product can only be bought if it is added to the order at least this many times. If you keep "
+            "the field empty or set it to 0, there is no special limit for this product."
+        ),
+    )
+    max_per_order = models.PositiveIntegerField(
+        verbose_name=_("Maximum amount per order"),
+        null=True,
+        blank=True,
+        help_text=_(
+            "This product can only be bought at most this many times within one order. If you keep the field "
+            "empty or set it to 0, there is no special limit for this product. The limit for the maximum "
+            "number of products in the whole order applies regardless."
         ),
     )
     require_approval = models.BooleanField(
@@ -1845,6 +1885,34 @@ class ExhibitionProduct(LoggedModel):
             "rate": floatformat(self.tax_rule.rate, -2),
             "tax": localize_event_text(self.tax_rule.name) or _("taxes"),
         }
+
+    @property
+    def effective_max_per_order(self):
+        """The organizer's maximum per order, never above the technical ceiling."""
+        return min(self.max_per_order or MAX_UNITS_PER_ORDER, MAX_UNITS_PER_ORDER)
+
+    @property
+    def smallest_order(self):
+        """The fewest units one order can hold, which is also what a waiting-list invite reserves."""
+        return max(self.min_per_order or 1, 1)
+
+    def can_cover_smallest_order(self, remaining):
+        """Whether ``remaining`` places (None for unlimited) are enough for the smallest order."""
+        return remaining is None or remaining >= self.smallest_order
+
+    def order_limit_error(self, count):
+        """Why ``count`` of this product cannot be in one order, or None when the amount is allowed."""
+        if count and count > self.effective_max_per_order:
+            return _("You cannot select more than %(max)s products of the product %(product)s.") % {
+                "max": self.effective_max_per_order,
+                "product": self,
+            }
+        if count and self.min_per_order and count < self.min_per_order:
+            return _("You need to select at least %(min)s products of the product %(product)s.") % {
+                "min": self.min_per_order,
+                "product": self,
+            }
+        return None
 
     def original_price_for_display(self, price, variation=None):
         """Return a cosmetic comparison price only when it is higher than the current price.
@@ -2174,6 +2242,10 @@ class ExhibitionQuotaExceeded(ExhibitionOrderError):
     """A quota has no capacity left for the products asked for."""
 
 
+class ExhibitionOrderLimitError(ExhibitionOrderError):
+    """The order breaks a product's minimum or maximum amount per order; the message is shown to the buyer."""
+
+
 def generate_exhibition_order_code(event):
     while True:
         code = get_random_string(length=settings.ENTROPY["order_code"], allowed_chars=ORDER_CODE_CHARSET)
@@ -2188,15 +2260,23 @@ def i18n_texts(value):
     return {str(text).strip().casefold() for text in texts if text}
 
 
-def find_order_organization(order):
-    """The organisation of the same name as the order's, since one email can manage several organisations."""
+def find_order_organizations(order):
+    """The organisations of the same name as the order's, since one email can manage several organisations."""
     name = (order.organization_name or order.name).strip().casefold()
     if not name:
-        return None
-    for organization in ExhibitorInfo.objects.filter(event=order.event).order_by("pk"):
-        if name in i18n_texts(organization.name):
-            return organization
-    return None
+        return []
+    return [
+        organization
+        for organization in ExhibitorInfo.objects.filter(event=order.event).order_by("pk")
+        if name in i18n_texts(organization.name)
+    ]
+
+
+class ExhibitionOrderQuerySet(models.QuerySet):
+    def for_organization(self, organization):
+        """Orders linked to an organisation, either as a whole or through one of their booths."""
+        booths = ExhibitionOrderPosition.objects.filter(order=OuterRef("pk"), organization=organization)
+        return self.filter(Q(organization=organization) | Exists(booths))
 
 
 def group_tax_amounts(taxes):
@@ -2210,6 +2290,8 @@ def group_tax_amounts(taxes):
 
 class ExhibitionOrder(LoggedModel):
     """A purchase of exhibition products, kept apart from the ticket orders."""
+
+    objects = ExhibitionOrderQuerySet.as_manager()
 
     event = models.ForeignKey(
         Event,
@@ -2409,14 +2491,72 @@ class ExhibitionOrder(LoggedModel):
             self.save(update_fields=["payment_provider"])
             self.log_action(LOG_ORDER_PAYMENT_CHANGED, data={"old_provider": previous, "provider": provider}, user=user)
 
+    @property
+    def linked_organizations(self):
+        """Every profile of this order: one per booth, or the one an order without booths belongs to."""
+        return list(
+            ExhibitorInfo.objects.filter(Q(pk=self.organization_id) | Q(exhibition_order_positions__order=self))
+            .order_by("pk")
+            .distinct()
+        )
+
     def link_organization(self, user=None):
-        """Create or reuse the organisation of a paid order and give it the roles its products come with."""
+        """Give each booth of a paid order its own profile, as every ticket stands for its own attendee.
+
+        A profile of the same name that has no paid booth yet is reused before a new one is created.
+        Products without a booth belong to the order's first profile, add-ons to that of their base product.
+        """
         positions = list(self.positions.all())
+        addons = defaultdict(list)
+        for position in positions:
+            if position.addon_to_id:
+                addons[position.addon_to_id].append(position)
+        bases = [position for position in positions if not position.addon_to_id]
+        booths = [position for position in bases if position.includes_booth]
+        others = [position for position in bases if not position.includes_booth]
+
+        candidates = find_order_organizations(self)
+        if self.organization and self.organization not in candidates:
+            candidates.insert(0, self.organization)
+        if booths:
+            taken = self._organizations_with_a_booth()
+            candidates = [organization for organization in candidates if organization.pk not in taken]
+        elif self.organization:
+            candidates = [self.organization]
+
+        first = None
+        for index, booth in enumerate(booths or [None]):
+            members = ([booth, *addons[booth.pk]] if booth else []) + (others if index == 0 else [])
+            if index == 0:
+                members += [addon for position in others for addon in addons[position.pk]]
+            organization = self._assign_organization(candidates.pop(0) if candidates else None, members, user)
+            if booth and booth.organization_id != organization.pk:
+                booth.organization = organization
+                booth.save(update_fields=["organization"])
+            first = first or organization
+        if self.organization_id != first.pk:
+            self.organization = first
+            self.save(update_fields=["organization"])
+        return first
+
+    def _organizations_with_a_booth(self):
+        """Profiles that already stand for a booth of another paid order."""
+        booths = ExhibitionOrderPosition.objects.filter(
+            order__event=self.event,
+            order__status=ExhibitionOrderStatus.PAID,
+            includes_booth=True,
+            addon_to__isnull=True,
+        ).exclude(order=self)
+        # Orders paid before booths had their own profile only carry the link on the order.
+        return {own or shared for own, shared in booths.values_list("organization_id", "order__organization_id")}
+
+    def _assign_organization(self, organization, positions, user):
+        """Create or reuse a profile and give it the roles that its products come with."""
         is_sponsor = any(position.is_sponsorship for position in positions)
         has_booth = any(position.includes_booth for position in positions)
-        organization = self.organization or find_order_organization(self)
         changed = {}
-        if organization is None:
+        created = organization is None
+        if created:
             organization = ExhibitorInfo.objects.create(
                 event=self.event,
                 name=self.organization_name or self.name,
@@ -2426,9 +2566,7 @@ class ExhibitionOrder(LoggedModel):
                 is_exhibitor=has_booth,
                 source_order=self,
             )
-            created = True
         else:
-            created = False
             if not organization.active and organization.source_order_id:
                 changed["active"] = True
             if is_sponsor and not organization.is_sponsor:
@@ -2441,9 +2579,6 @@ class ExhibitionOrder(LoggedModel):
                 setattr(organization, name, value)
             if changed:
                 organization.save(update_fields=list(changed))
-        if self.organization_id != organization.pk:
-            self.organization = organization
-            self.save(update_fields=["organization"])
         organization.log_action(
             LOG_ORGANIZATION_ORDERED,
             data={"exhibition_order": self.code, "created": created, "changed": list(changed)},
@@ -2452,11 +2587,15 @@ class ExhibitionOrder(LoggedModel):
         return organization
 
     def release_organization(self, user=None):
-        """Hide a profile an order created once no paid order or accepted request keeps it; others stay as set."""
-        organization = self.organization
-        if organization is None or not organization.active or not organization.source_order_id:
+        """Hide the profiles an order created once no paid order or accepted request keeps them."""
+        for organization in self.linked_organizations:
+            self._release(organization, user)
+
+    def _release(self, organization, user):
+        if not organization.active or not organization.source_order_id:
             return
-        if organization.exhibition_orders.filter(status=ExhibitionOrderStatus.PAID).exclude(pk=self.pk).exists():
+        other_orders = ExhibitionOrder.objects.for_organization(organization).exclude(pk=self.pk)
+        if other_orders.filter(status=ExhibitionOrderStatus.PAID).exists():
             return
         if organization.source_requests.filter(state__in=ACCEPTED_REQUEST_STATES).exists():
             return
@@ -2550,6 +2689,15 @@ class ExhibitionOrderPosition(models.Model):
         blank=True,
         related_name="addons",
         verbose_name=_("Add-on to"),
+    )
+    organization = models.ForeignKey(
+        ExhibitorInfo,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="exhibition_order_positions",
+        verbose_name=_("Organization"),
+        help_text=_("The profile this booth belongs to. Only booths have one of their own."),
     )
 
     class Meta:
@@ -2816,7 +2964,7 @@ class ExhibitionWaitingListEntry(LoggedModel):
             raise ExhibitionWaitingListException(_("This product is not currently on sale."))
         if self.product.has_variations:
             raise ExhibitionWaitingListException(_("Waiting lists are not available for products with variations."))
-        if self.product.remaining_capacity(count_waitinglist=False) == 0:
+        if not self.product.can_cover_smallest_order(self.product.remaining_capacity(count_waitinglist=False)):
             raise ExhibitionWaitingListException(_("This product is currently not available."))
 
         settings_obj = ExhibitorSettings.objects.filter(event=self.event).first()
@@ -2841,7 +2989,7 @@ class ExhibitionWaitingListEntry(LoggedModel):
                 raise ExhibitionWaitingListException(_("This product is not currently on sale."))
             if self.product.has_variations:
                 raise ExhibitionWaitingListException(_("Waiting lists are not available for products with variations."))
-            if self.product.remaining_capacity(count_waitinglist=False) == 0:
+            if not self.product.can_cover_smallest_order(self.product.remaining_capacity(count_waitinglist=False)):
                 raise ExhibitionWaitingListException(_("This product is currently not available."))
 
             code = generate_waiting_list_invite_code()
@@ -2888,6 +3036,11 @@ class ExhibitionWaitingListEntry(LoggedModel):
         self.refresh_from_db(fields=["invite_redeemed_at", "redeemed_order"])
 
 
+def waiting_list_units():
+    """Places held by waiting-list entries: each one takes its product's smallest possible order."""
+    return Coalesce(Sum(Greatest(Coalesce("product__min_per_order", Value(1)), Value(1))), 0)
+
+
 def waiting_list_capacity_filter():
     """Active invites always count. Uninvited waiters count only while their queue is open."""
     active_invite = Q(
@@ -2923,7 +3076,7 @@ class ExhibitionQuotaQuerySet(models.QuerySet):
             .filter(waiting_list_capacity_filter())
             .order_by()
             .values("product__quotas")
-            .annotate(count=Count("pk"))
+            .annotate(count=waiting_list_units())
             .values("count")
         )
         # Exclude positions already covered by quota.products so a position matching both links counts once.
@@ -3011,21 +3164,21 @@ class ExhibitionQuota(LoggedModel):
         return used
 
     def count_waitinglist(self):
-        """Unassigned waiters on an open queue, plus active (unredeemed, unexpired) invites."""
+        """Places held by unassigned waiters on an open queue, plus active (unredeemed, unexpired) invites."""
         return (
             ExhibitionWaitingListEntry.objects.filter(product__quotas=self)
             .filter(waiting_list_capacity_filter())
-            .count()
+            .aggregate(units=waiting_list_units())["units"]
         )
 
     def count_active_invites(self):
-        """Active invites that already reserve capacity (like ticket vouchers with block_quota)."""
+        """Places held by active invites (like ticket vouchers with block_quota)."""
         return ExhibitionWaitingListEntry.objects.filter(
             product__quotas=self,
             invite_code__isnull=False,
             invite_redeemed_at__isnull=True,
             invite_valid_until__gt=timezone.now(),
-        ).count()
+        ).aggregate(units=waiting_list_units())["units"]
 
     def matches_item(self, product, variation=None):
         """Whether a product/variation selection consumes a place in this quota."""
@@ -3119,7 +3272,7 @@ def reserve_quota_capacity(items, *, ignore_invite=None):
                 names.append(f"{product} – {variation}" if variation is not None else str(product))
         used = quota.count_used(count_waitinglist=False)
         if ignore_invite and ignore_invite.product_id in quota_product_ids and ignore_invite.has_active_invite:
-            used = max(used - 1, 0)
+            used = max(used - ignore_invite.product.smallest_order, 0)
         if needed and used + needed > quota.size:
             raise ExhibitionQuotaExceeded(f"{', '.join(names)} is sold out.")
 
